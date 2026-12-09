@@ -19,7 +19,10 @@ import json
 import os
 from pathlib import Path
 import plistlib
-import pwd
+try:
+    import pwd
+except ImportError:
+    pwd = None  # type: ignore[assignment]
 import re
 import runpy
 import shutil
@@ -171,12 +174,65 @@ def seal_local_lock_row(patcher_dir: Path, lock_dir: Path, row: str, path_in_sto
         for ln in lock_file.read_text(encoding='utf-8').splitlines():
             if ln.strip().startswith('#'):
                 comments.append(ln)
+    # Write a placeholder row first so lock.py's row_hash() reads `# hash: release-files` / `# hash: without`
+    lock_file.write_text('\n'.join(comments + [f'- {rel}']) + '\n', encoding='utf-8')
     if path_in_store.is_file():
         digest = sha256_file(path_in_store)
     else:
-        digest = run_capture([sys.executable, '-I', str(patcher_dir / 'pipeline' / 'lock.py'), 'hash', str(lock_dir), row, str(path_in_store)])
+        lock_mod = runpy.run_path(str(patcher_dir / 'pipeline' / 'lock.py'))
+        digest = lock_mod['row_hash'](str(lock_dir), row, str(path_in_store))
     body = '\n'.join(comments + [f'{digest} {rel}']) + '\n'
     lock_file.write_text(body, encoding='utf-8')
+
+
+def stage_ci_ours_artifacts(
+    patcher_dir: Path,
+    kit_dir: Path,
+    inputs_common: Path,
+    inputs_donor: Path,
+    inputs_golden: Path,
+) -> list[str]:
+    """Copy CI-built open-source `ours` artifacts into patcher_dir/store/ours and seal their lock rows.
+
+    Raises FileNotFoundError if any required artifact (including kernel_repair_efi,
+    kernel_repair_binding, and intel_commpage_abi) is absent from kit_dir/ours.
+    """
+    ours = kit_dir / 'ours'
+    ours_map: list[tuple[Path, str, Path | None]] = [
+        (inputs_golden, 'display_state_shim', next((ours / 'display_state_shim').glob('*/dss_shim.dylib'), None)),
+        (inputs_golden, 'windowserver_filter_shim', next((ours / 'ws').glob('*/windowserver_filter.dylib'), None)),
+        (inputs_donor, 'corespotlight_compat_shim', next((ours / 'cs').glob('*/corespotlight_compat.dylib'), None)),
+        (inputs_golden, 'corewifi_compat', ours / 'corewifi' / 'corewifi_compat.dylib'),
+        (inputs_common, 'codeid_carrier', next((ours / 'codeid').glob('codeid-carrier-*'), None)),
+        (inputs_common, 'fl', ours / 'fl' / 'fl'),
+        (inputs_common, 'ripatch', next((ours / 'ripatch').glob('*/ripatch'), None)),
+        (inputs_common, 'oclp_source', next((ours / 'oclp_source').glob('*/oclp-source.tar'), None)),
+        (inputs_golden, 'kernel_repair_efi', ours / 'kernel_repair_efi' if (ours / 'kernel_repair_efi').is_dir() else None),
+        (inputs_golden, 'kernel_repair_binding', ours / 'kernel_repair_binding' if (ours / 'kernel_repair_binding').is_dir() else None),
+        (inputs_golden, 'intel_commpage_abi', ours / 'commpage' / 'build' / 'commpage_abi.hpp' if (ours / 'commpage' / 'build' / 'commpage_abi.hpp').is_file() else None),
+    ]
+    missing = [row_name for _ldir, row_name, built in ours_map if built is None or not built.exists()]
+    if missing:
+        raise FileNotFoundError(
+            'Missing required GoldenGateKit ours artifact(s): '
+            + ', '.join(missing)
+            + f' (searched under {ours}). Rebuild GoldenGateKit-macos.tar.gz with BUILD_KERNEL_REPAIRS=1.'
+        )
+
+    sealed: list[str] = []
+    for ldir, row_name, built in ours_map:
+        assert built is not None
+        dst = patcher_dir / 'store' / 'ours' / row_name / built.name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if built.is_dir():
+            if dst.exists():
+                shutil.rmtree(dst)
+            shutil.copytree(built, dst)
+        else:
+            shutil.copy2(built, dst)
+        seal_local_lock_row(patcher_dir, ldir, row_name, dst)
+        sealed.append(row_name)
+    return sealed
 
 
 def stage_kit_pure_python(
@@ -678,29 +734,7 @@ def main() -> int:
         shutil.copytree(ours / 'hao_runtime_public', rt_payload)
         seal_local_lock_row(patcher_dir, inputs_golden, 'hao_runtime', rt_payload)
 
-    ours_map = [
-        (inputs_golden, 'display_state_shim', next((ours / 'display_state_shim').glob('*/dss_shim.dylib'), None)),
-        (inputs_golden, 'windowserver_filter_shim', next((ours / 'ws').glob('*/windowserver_filter.dylib'), None)),
-        (inputs_donor, 'corespotlight_compat_shim', next((ours / 'cs').glob('*/corespotlight_compat.dylib'), None)),
-        (inputs_golden, 'corewifi_compat', ours / 'corewifi' / 'corewifi_compat.dylib'),
-        (inputs_common, 'codeid_carrier', next((ours / 'codeid').glob('codeid-carrier-*'), None)),
-        (inputs_common, 'fl', ours / 'fl' / 'fl'),
-        (inputs_common, 'ripatch', next((ours / 'ripatch').glob('*/ripatch'), None)),
-        (inputs_common, 'oclp_source', next((ours / 'oclp_source').glob('*/oclp-source.tar'), None)),
-        (inputs_golden, 'kernel_repair_efi', ours / 'kernel_repair_efi' if (ours / 'kernel_repair_efi').is_dir() else None),
-        (inputs_golden, 'kernel_repair_binding', ours / 'kernel_repair_binding' if (ours / 'kernel_repair_binding').is_dir() else None),
-        (inputs_golden, 'intel_commpage_abi', ours / 'commpage' / 'build' / 'commpage_abi.hpp' if (ours / 'commpage' / 'build' / 'commpage_abi.hpp').is_file() else None),
-    ]
-    for ldir, row_name, built in ours_map:
-        if built is None or not built.exists():
-            continue
-        dst = patcher_dir / 'store' / 'ours' / row_name / built.name
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        if built.is_dir():
-            shutil.copytree(built, dst, dirs_exist_ok=True)
-        else:
-            shutil.copy2(built, dst)
-        seal_local_lock_row(patcher_dir, ldir, row_name, dst)
+    stage_ci_ours_artifacts(patcher_dir, kit_dir, inputs_common, inputs_donor, inputs_golden)
 
     # Set HAO_MIRROR to host Range bridge so ipsw-stream & donor-inputs read via host proxy/local files
     mirror_env = os.environ.copy()

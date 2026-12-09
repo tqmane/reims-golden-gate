@@ -172,9 +172,15 @@ python3 -I "$WORK/hao-patcher/pipeline/unpack/build-tools" oclp-source-rebuild "
 if [[ "$BUILD_KERNEL_REPAIRS" != "0" ]]; then
   echo "==> Streaming temporary Apple 26B131/25G342 inputs to compile open-source IntelCommpage.kext (deleted before packing)"
   APPLE_TMP="$WORK/apple-tmp"
-  mkdir -p "$APPLE_TMP"
+  mkdir -p "$APPLE_TMP" "$APPLE_TMP/mnt-sys" "$APPLE_TMP/mnt-ros" "$APPLE_TMP/mnt-kdk"
+  cleanup_apple_tmp() {
+    hdiutil detach "$APPLE_TMP/mnt-sys" >/dev/null 2>&1 || true
+    hdiutil detach "$APPLE_TMP/mnt-ros" >/dev/null 2>&1 || true
+    hdiutil detach "$APPLE_TMP/mnt-kdk" >/dev/null 2>&1 || true
+  }
+  trap cleanup_apple_tmp EXIT
+
   IPSW_URL="$(py_get golden_gate.ipsw_url)"
-  IPSW_SHA="$(py_get golden_gate.ipsw_sha256)"
   KDK_URL="$(py_get golden_gate.donor_kdk_url)"
   KDK_SHA="$(py_get golden_gate.donor_kdk_sha256)"
   IPSW_TOOL_URL="$(py_get ipsw_tool.macos.url)"
@@ -182,21 +188,57 @@ if [[ "$BUILD_KERNEL_REPAIRS" != "0" ]]; then
   fetch_checked "$IPSW_TOOL_URL" "$IPSW_TOOL_SHA" "$APPLE_TMP/ipsw.tar.gz"
   tar -xzf "$APPLE_TMP/ipsw.tar.gz" -C "$APPLE_TMP" ipsw
   export PATH="$APPLE_TMP:$PATH"
-  fetch_checked "$KDK_URL" "$KDK_SHA" "$APPLE_TMP/kdk.dmg"
-  python3 -I "$WORK/hao-patcher/pipeline/unpack/ipsw-stream" \
-    --ipsw "$IPSW_URL" --board j293ap --out "$APPLE_TMP/gg-us" --roles filesystem,rosetta
-  mkdir -p "$APPLE_TMP/mnt-sys" "$APPLE_TMP/mnt-ros" "$APPLE_TMP/mnt-kdk"
-  hdiutil attach -readonly -nobrowse -mountpoint "$APPLE_TMP/mnt-sys" "$APPLE_TMP/gg-us/filesystem.dmg"
-  hdiutil attach -readonly -nobrowse -mountpoint "$APPLE_TMP/mnt-ros" "$APPLE_TMP/gg-us/rosetta.dmg"
-  hdiutil attach -readonly -nobrowse -mountpoint "$APPLE_TMP/mnt-kdk" "$APPLE_TMP/kdk.dmg"
-  trap 'hdiutil detach "$APPLE_TMP/mnt-sys" >/dev/null 2>&1 || true; hdiutil detach "$APPLE_TMP/mnt-ros" >/dev/null 2>&1 || true; hdiutil detach "$APPLE_TMP/mnt-kdk" >/dev/null 2>&1 || true' EXIT
 
-  SYS_KERN="$(find "$APPLE_TMP/mnt-sys" -maxdepth 5 -path '*/System/Library/Kernels/kernel' | head -n1)"
-  BOOT_KC="$(find "$APPLE_TMP/mnt-sys" -maxdepth 5 -path '*/System/Library/KernelCollections/BootKernelExtensions.kc' | head -n1)"
+  # Stream filesystem.dmg first, copy only the thin x86_64 kernel, verify its SHA-256, and free the ~11 GiB DMG immediately
+  python3 -I "$ROOT/tools/stream_ipsw_role.py" \
+    --patcher "$WORK/hao-patcher" \
+    --ipsw "$IPSW_URL" \
+    --board j293ap \
+    --role filesystem \
+    --ipsw-tool "$APPLE_TMP/ipsw" \
+    --out "$APPLE_TMP/filesystem.dmg"
+  hdiutil attach -readonly -nobrowse -mountpoint "$APPLE_TMP/mnt-sys" "$APPLE_TMP/filesystem.dmg"
+  FOUND_KERN="$(find "$APPLE_TMP/mnt-sys" -maxdepth 5 -path '*/System/Library/Kernels/kernel' | head -n1)"
+  [[ -n "$FOUND_KERN" && -f "$FOUND_KERN" ]] || { echo "Missing System/Library/Kernels/kernel in filesystem.dmg" >&2; exit 1; }
+  SYS_KERN="$APPLE_TMP/kernel"
+  cp "$FOUND_KERN" "$SYS_KERN"
+  hdiutil detach "$APPLE_TMP/mnt-sys"
+  rm -f "$APPLE_TMP/filesystem.dmg"
+
+  EXPECTED_KERN_SHA="$(python3 -c "import json, sys; print(json.load(open(sys.argv[1]))['kernel']['sha256'])" "$WORK/hao-patcher/tools/kernel-fixes/profiles/26B131/profile.json")"
+  ACTUAL_KERN_SHA="$(shasum -a 256 "$SYS_KERN" | awk '{print $1}')"
+  if [[ "$ACTUAL_KERN_SHA" != "$EXPECTED_KERN_SHA" ]]; then
+    echo "Kernel SHA256 mismatch: expected $EXPECTED_KERN_SHA, got $ACTUAL_KERN_SHA" >&2
+    exit 1
+  fi
+
+  # Stream rosetta.dmg (~1 GiB) for the x86_64 dyld shared cache and fetch Tahoe 25G342 KDK
+  python3 -I "$ROOT/tools/stream_ipsw_role.py" \
+    --patcher "$WORK/hao-patcher" \
+    --ipsw "$IPSW_URL" \
+    --board j293ap \
+    --role rosetta \
+    --ipsw-tool "$APPLE_TMP/ipsw" \
+    --out "$APPLE_TMP/rosetta.dmg"
+  hdiutil attach -readonly -nobrowse -mountpoint "$APPLE_TMP/mnt-ros" "$APPLE_TMP/rosetta.dmg"
   ROS_DSC="$(find "$APPLE_TMP/mnt-ros" -maxdepth 5 -path '*/dyld_shared_cache_x86_64' | head -n1)"
+  [[ -n "$ROS_DSC" && -f "$ROS_DSC" ]] || { echo "Missing dyld_shared_cache_x86_64 in rosetta.dmg" >&2; exit 1; }
+
+  fetch_checked "$KDK_URL" "$KDK_SHA" "$APPLE_TMP/kdk.dmg"
+  hdiutil attach -readonly -nobrowse -mountpoint "$APPLE_TMP/mnt-kdk" "$APPLE_TMP/kdk.dmg"
   KDK_DIR="$(find "$APPLE_TMP/mnt-kdk" -maxdepth 4 -type d -name '*.kdk' | head -n1)"
+  [[ -n "$KDK_DIR" && -d "$KDK_DIR" ]] || { echo "Missing *.kdk in kdk.dmg" >&2; exit 1; }
 
   python3 -I "$WORK/hao-patcher/tools/kernel-fixes/kernel-fixes" kdk-donors "$KDK_DIR" "$APPLE_TMP/kdk-donors" --build 25G342
+
+  # Build a minimal valid x86_64 MH_FILESET bootstrap BootKC wrapping the 26B131 kernel + Tahoe 25G342 IOSurface & Sandbox
+  BOOT_KC="$APPLE_TMP/bootstrap-BootKernelExtensions.kc"
+  python3 -I "$ROOT/tools/make_bootstrap_kc.py" \
+    --kernel "$SYS_KERN" \
+    --iosurface "$APPLE_TMP/kdk-donors/IOSurface" \
+    --sandbox "$APPLE_TMP/kdk-donors/Sandbox" \
+    --out "$BOOT_KC"
+
   python3 -I "$WORK/hao-patcher/tools/kernel-fixes/kernel-fixes" complete-profile \
     --profile "$WORK/hao-patcher/tools/kernel-fixes/profiles/26B131" \
     --kernel "$SYS_KERN" --boot-kc "$BOOT_KC" --dyld-cache "$ROS_DSC" \
@@ -220,11 +262,44 @@ if [[ "$BUILD_KERNEL_REPAIRS" != "0" ]]; then
     --boot-kc "$BOOT_KC" \
     --metadata-kc "$BOOT_KC" \
     --abi-header "$BUILD_STORE/commpage/build/commpage_abi.hpp" \
-    --output "$BUILD_STORE/kernel_repair_binding" || true
+    --output "$BUILD_STORE/kernel_repair_binding"
 
-  hdiutil detach "$APPLE_TMP/mnt-sys" || true
-  hdiutil detach "$APPLE_TMP/mnt-ros" || true
-  hdiutil detach "$APPLE_TMP/mnt-kdk" || true
+  # Self-check both binder and binder-only (guest kc-binder fallback) modes before packing
+  echo "==> Verifying kernel repairs with hao-opencore repair_binding.py + kc_bind.py"
+  python3 -I "$WORK/hao-patcher/tools/kc-binder/src/stage.py" "$APPLE_TMP/kc-binder-stage"
+  python3 -I "$WORK/hao-patcher/patches/hao-opencore/src/repair_binding.py" bind \
+    --profile "$BUILD_STORE/kernel_repair_binding/profile.json" \
+    --artifact "$BUILD_STORE/kernel_repair_efi" \
+    --boot-kc "$BOOT_KC" \
+    --output "$APPLE_TMP/row-bound"
+  python3 -I "$WORK/hao-patcher/patches/hao-opencore/src/kc_bind.py" \
+    --binder "$APPLE_TMP/kc-binder-stage" \
+    --boot-kc "$BOOT_KC" \
+    --row "$BUILD_STORE/kernel_repair_efi" \
+    --profile "$BUILD_STORE/kernel_repair_binding/profile.json" \
+    --abi-header "$BUILD_STORE/commpage/build/commpage_abi.hpp" \
+    --row-bound "$APPLE_TMP/row-bound" \
+    --out "$APPLE_TMP/kc-bound" \
+    --record "$APPLE_TMP/kc-binder.json"
+  python3 -I "$WORK/hao-patcher/patches/hao-opencore/src/kc_bind.py" \
+    --binder "$APPLE_TMP/kc-binder-stage" \
+    --boot-kc "$BOOT_KC" \
+    --row "$BUILD_STORE/kernel_repair_efi" \
+    --profile "$BUILD_STORE/kernel_repair_binding/profile.json" \
+    --abi-header "$BUILD_STORE/commpage/build/commpage_abi.hpp" \
+    --row-bound "" \
+    --out "$APPLE_TMP/kc-bound-only" \
+    --record "$APPLE_TMP/kc-binder-only.json"
+
+  # Strip runner-local build metadata & object intermediates before staging into public kit
+  rm -f "$BUILD_STORE/kernel_repair_binding/build.json"
+  COMMPAGE_ABI_KEEP="$APPLE_TMP/commpage_abi.hpp"
+  cp "$BUILD_STORE/commpage/build/commpage_abi.hpp" "$COMMPAGE_ABI_KEEP"
+  rm -rf "$BUILD_STORE/commpage"
+  mkdir -p "$BUILD_STORE/commpage/build"
+  cp "$COMMPAGE_ABI_KEEP" "$BUILD_STORE/commpage/build/commpage_abi.hpp"
+
+  cleanup_apple_tmp
   trap - EXIT
   rm -rf "$APPLE_TMP"
 fi
@@ -259,6 +334,22 @@ mkdir -p "$KIT/ours/hao_runtime_public"
 tar -xzf "$RUNTIME_PUB_TGZ" -C "$KIT/ours/hao_runtime_public" --strip-components=1
 
 cp -R "$BUILD_STORE/"* "$KIT/ours/"
+
+if [[ "$BUILD_KERNEL_REPAIRS" != "0" ]]; then
+  for req in \
+    "ours/commpage/build/commpage_abi.hpp" \
+    "ours/kernel_repair_efi/EFI/OC/config.plist" \
+    "ours/kernel_repair_efi/EFI/OC/Kexts/IntelCommpage.kext/Contents/MacOS/IntelCommpage" \
+    "ours/kernel_repair_efi/build.json" \
+    "ours/kernel_repair_binding/profile.json" \
+    "ours/kernel_repair_binding/metadata-review.json"
+  do
+    if [[ ! -f "$KIT/$req" ]]; then
+      echo "Missing required kernel repair artifact in kit: $req" >&2
+      exit 1
+    fi
+  done
+fi
 
 cp "$WORK/reims/firmware/prebuilt/ReimsGraphics.rom" "$KIT/reims-graphics/ReimsGraphics.rom"
 cp "$WORK/reims/guest/prebuilt/set.toml" "$KIT/reims-graphics/set.toml"

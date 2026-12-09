@@ -66,6 +66,8 @@ jobs:
       - name: Run Python unit tests
         run: python3 -m unittest discover -s tests -v
       - name: Build OpenCore Pack and macOS Builder Kit
+        env:
+          BUILD_KERNEL_REPAIRS: '1'
         run: bash tools/ci_build_kit_macos.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

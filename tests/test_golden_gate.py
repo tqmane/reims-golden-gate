@@ -20,6 +20,8 @@ import gpt_fat32  # noqa: E402
 import oc_extract  # noqa: E402
 import ipsw_builder  # noqa: E402
 import ci_package_engine_win  # noqa: E402
+import guest_assemble_driver  # noqa: E402
+import make_bootstrap_kc  # noqa: E402
 
 
 class GoldenGateTests(unittest.TestCase):
@@ -503,6 +505,282 @@ class GoldenGateTests(unittest.TestCase):
                 rc = ipsw_builder.run_build(args)
             self.assertEqual(rc, 0)
             zd_mock.assert_called_once()
+
+    def test_make_bootstrap_kc_valid_fileset(self) -> None:
+        def build_thin_x64(segs: list[tuple[str, int, int, bytes]], uuid_bytes: bytes) -> bytes:
+            # First pass: compute header size
+            hdr_size = 32 + len(segs) * 72 + 24
+            data_start = 0x1000
+            assert hdr_size <= data_start
+            buf = bytearray(data_start)
+            cmds = []
+            for idx, (name, vmaddr, vmsize, payload) in enumerate(segs):
+                if idx == 0:
+                    fileoff = 0
+                    filesize = data_start + len(payload)
+                    buf.extend(payload)
+                else:
+                    fileoff = len(buf)
+                    filesize = len(payload)
+                    buf.extend(payload)
+                cmds.append(
+                    struct.pack('<II', 0x19, 72)
+                    + name.encode('ascii').ljust(16, b'\0')
+                    + struct.pack('<QQQQiiII', vmaddr, max(vmsize, filesize), fileoff, filesize, 7, 5, 0, 0)
+                )
+            cmds.append(struct.pack('<II', 0x1B, 24) + uuid_bytes)
+            blob = b''.join(cmds)
+            header = struct.pack('<8I', 0xFEEDFACF, 0x01000007, 3, 2, len(cmds), len(blob), 0, 0)
+            buf[: len(header) + len(blob)] = header + blob
+            return bytes(buf)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            k_uuid = bytes(range(0x10, 0x20))
+            io_uuid = bytes(range(0x20, 0x30))
+            sb_uuid = bytes(range(0x30, 0x40))
+
+            kern_p = tmp / 'kernel'
+            io_p = tmp / 'IOSurface'
+            sb_p = tmp / 'Sandbox'
+            out_kc = tmp / 'BootKernelExtensions.kc'
+
+            kern_p.write_bytes(
+                build_thin_x64(
+                    [
+                        ('__TEXT', 0xFFFFFF8000200000, 0x4000, b'\x90' * 0x400 + b'Darwin Kernel Version 27.2.0: test\0'),
+                        ('__DATA', 0xFFFFFF8000300000, 0x2000, b'\xAA' * 0x1000),
+                    ],
+                    k_uuid,
+                )
+            )
+            io_p.write_bytes(build_thin_x64([('__TEXT', 0x0, 0x4000, b'\x55\x48\x89\xe5' + b'\xCC' * 0x100)], io_uuid))
+            sb_p.write_bytes(build_thin_x64([('__TEXT', 0x0, 0x4000, b'\x55\x48\x89\xe5' + b'\xDD' * 0x100)], sb_uuid))
+
+            rec = make_bootstrap_kc.build_bootstrap_kc(kern_p, io_p, sb_p, out_kc)
+            data = out_kc.read_bytes()
+
+            magic, cputype, _sub, filetype, ncmds, sizeofcmds, _, _ = struct.unpack_from('<8I', data, 0)
+            self.assertEqual((magic, cputype, filetype), (0xFEEDFACF, 0x01000007, 12))
+
+            pos = 32
+            outer_uuid = None
+            outer_segs = {}
+            fileset_entries = {}
+            prelink_blob = None
+            for _ in range(ncmds):
+                cmd, cmdsize = struct.unpack_from('<II', data, pos)
+                if cmd == 0x1B:
+                    outer_uuid = data[pos + 8 : pos + 24]
+                elif cmd == 0x19:
+                    sname = data[pos + 8 : pos + 24].split(b'\0', 1)[0].decode('ascii')
+                    va, vsz, foff, fsz, _, _, nsects, _ = struct.unpack_from('<QQQQiiII', data, pos + 24)
+                    outer_segs[sname] = (va, vsz, foff, fsz)
+                    if sname == '__PRELINK_INFO':
+                        self.assertEqual(nsects, 1)
+                        sec_pos = pos + 72
+                        sectname = data[sec_pos : sec_pos + 16].split(b'\0', 1)[0]
+                        self.assertEqual(sectname, b'__info')
+                        _sa, sec_sz, sec_off = struct.unpack_from('<QQI', data, sec_pos + 32)
+                        prelink_blob = data[sec_off : sec_off + sec_sz]
+                elif cmd == 0x80000035:
+                    va, foff, name_off = struct.unpack_from('<QQI', data, pos + 8)
+                    ename = data[pos + name_off : pos + cmdsize].split(b'\0', 1)[0].decode('ascii')
+                    fileset_entries[ename] = (va, foff)
+                pos += cmdsize
+            self.assertEqual(pos, 32 + sizeofcmds)
+
+            self.assertIsNotNone(outer_uuid)
+            self.assertEqual(outer_uuid.hex(), rec['outer_uuid'])
+            self.assertEqual(
+                set(fileset_entries),
+                {'com.apple.kernel', 'com.apple.iokit.IOSurface', 'com.apple.security.sandbox'},
+            )
+            # Standalone kernel keeps exact VA (vm_slide = 0); kexts sit in 0xffffff... non-overlapping space
+            k_va, k_off = fileset_entries['com.apple.kernel']
+            io_va, io_off = fileset_entries['com.apple.iokit.IOSurface']
+            sb_va, sb_off = fileset_entries['com.apple.security.sandbox']
+            self.assertEqual(k_va, 0xFFFFFF8000200000)
+            self.assertGreaterEqual(io_va, 0xFFFFFF8040000000)
+            self.assertGreater(sb_va, io_va)
+
+            # Verify inner member segments shifted fileoff to member_off and outer segments mirror them
+            self.assertIn('__TEXT', outer_segs)
+            self.assertEqual(outer_segs['__TEXT'][0], 0xFFFFFF8000200000)
+            self.assertEqual(outer_segs['__TEXT'][2], k_off)
+            for _name, (m_va, m_off) in fileset_entries.items():
+                self.assertEqual(struct.unpack_from('<II', data, m_off), (0xFEEDFACF, 0x01000007))
+                # First LC_SEGMENT_64 must map header_va -> m_off
+                inner_cmd, _ = struct.unpack_from('<II', data, m_off + 32)
+                self.assertEqual(inner_cmd, 0x19)
+                ivm, _ivsz, ifoff, ifsz = struct.unpack_from('<QQQQ', data, m_off + 32 + 24)
+                self.assertEqual(ivm, m_va)
+                self.assertEqual(ifoff, m_off)
+                self.assertGreater(ifsz, 0)
+
+            self.assertIsNotNone(prelink_blob)
+            prelink = plistlib.loads(prelink_blob)
+            self.assertEqual(prelink['_PrelinkKCID'], outer_uuid)
+            ids = [e['CFBundleIdentifier'] for e in prelink['_PrelinkInfoDictionary']]
+            self.assertEqual(ids, ['com.apple.kernel', 'com.apple.iokit.IOSurface', 'com.apple.security.sandbox'])
+
+    def test_stage_ci_ours_artifacts_seals_kernel_repairs_and_rejects_missing(self) -> None:
+        minimal_lock_py = '''import hashlib, json, os, re, stat
+TOP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HASH_SCOPE = re.compile(r'^#\\s*hash:\\s*release-files(\\s|$)')
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        h.update(f.read())
+    return h.hexdigest()
+
+def in_scope(rel, only):
+    rel = rel.replace(os.sep, '/')
+    return any(rel == o or rel.startswith(o.rstrip('/') + '/') or o.startswith(rel + '/') for o in only)
+
+def content_sha256(top, only=None):
+    h = hashlib.sha256()
+    for d, dirs, files in os.walk(top):
+        dirs.sort()
+        for f in sorted(files + dirs):
+            p = os.path.join(d, f)
+            rel = os.path.relpath(p, top)
+            if only is not None and not in_scope(rel, only):
+                continue
+            st = os.lstat(p)
+            body = 'dir' if stat.S_ISDIR(st.st_mode) else ('file ' + sha256(p))
+            h.update(('%s %04o %s\\n' % (rel, stat.S_IMODE(st.st_mode), body)).encode())
+    return h.hexdigest()
+
+def scope(lock, name):
+    f = os.path.join(lock, name)
+    if not os.path.isfile(f):
+        return None
+    with open(f, encoding='utf-8') as fh:
+        if not any(HASH_SCOPE.match(l.rstrip('\\n')) for l in fh):
+            return None
+    with open(os.path.join(TOP, 'pipeline', 'release-classes.json'), encoding='utf-8') as rc:
+        entry = json.load(rc)['rows'][name]
+    return list(entry['include'])
+
+def row_hash(lock, name, p):
+    if os.path.isdir(p):
+        return content_sha256(p, scope(lock, name))
+    return sha256(p)
+'''
+
+        def make_fixture(root: Path):
+            patcher = root / 'hao-patcher'
+            kit = root / 'kit'
+            inputs_common = patcher / 'pipeline' / 'inputs' / 'common'
+            inputs_donor = patcher / 'pipeline' / 'inputs' / '25G342'
+            inputs_golden = patcher / 'pipeline' / 'inputs' / 'golden' / '26B131'
+            for d in (inputs_common, inputs_donor, inputs_golden):
+                d.mkdir(parents=True)
+            (patcher / 'pipeline' / 'lock.py').write_text(minimal_lock_py, encoding='utf-8')
+            (patcher / 'pipeline' / 'release-classes.json').write_text(
+                json.dumps({'rows': {'kernel_repair_binding': {'include': ['metadata-review.json', 'profile.json']}}}),
+                encoding='utf-8',
+            )
+            # Pre-populate upstream stale lock rows pointing into nonexistent store/artifacts/...
+            (inputs_golden / 'kernel_repair_efi').write_text(
+                '# upstream\n' + '0' * 64 + ' store/artifacts/kernel-repairs-26B131-r44\n', encoding='utf-8'
+            )
+            (inputs_golden / 'kernel_repair_binding').write_text(
+                '# hash: release-files\n' + '0' * 64 + ' store/artifacts/kernel-binding-26B131-r44\n', encoding='utf-8'
+            )
+            (inputs_golden / 'intel_commpage_abi').write_text(
+                '# upstream\n' + '0' * 64 + ' store/artifacts/commpage-26B131-r42/build/commpage_abi.hpp\n',
+                encoding='utf-8',
+            )
+
+            ours = kit / 'ours'
+            files_to_create = {
+                ours / 'display_state_shim' / 'built' / 'dss_shim.dylib': b'dss',
+                ours / 'ws' / 'built' / 'windowserver_filter.dylib': b'ws',
+                ours / 'cs' / 'built' / 'corespotlight_compat.dylib': b'cs',
+                ours / 'corewifi' / 'corewifi_compat.dylib': b'cw',
+                ours / 'codeid' / 'codeid-carrier-1' / 'carrier.o': b'cid',
+                ours / 'fl' / 'fl': b'fl',
+                ours / 'ripatch' / 'built' / 'ripatch': b'rp',
+                ours / 'oclp_source' / 'built' / 'oclp-source.tar': b'oclp',
+                ours / 'kernel_repair_efi' / 'build.json': b'{"inputs":{}}',
+                ours / 'kernel_repair_efi' / 'EFI' / 'OC' / 'config.plist': b'<plist/>',
+                ours / 'kernel_repair_efi' / 'EFI' / 'OC' / 'Kexts' / 'IntelCommpage.kext' / 'Contents' / 'MacOS' / 'IntelCommpage': b'\xcf\xfa\xed\xfe',
+                ours / 'kernel_repair_binding' / 'profile.json': b'{"schema":2}',
+                ours / 'kernel_repair_binding' / 'metadata-review.json': b'[]',
+                ours / 'kernel_repair_binding' / 'extra_ignored.txt': b'ignored-by-release-files',
+                ours / 'commpage' / 'build' / 'commpage_abi.hpp': b'static constexpr uintptr_t addr_kernel_header = 0xffffff8000200000ULL;\n',
+            }
+            for p, content in files_to_create.items():
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(content)
+            return patcher, kit, inputs_common, inputs_donor, inputs_golden
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            patcher, kit, ic, idonor, igolden = make_fixture(tmp / 'ok')
+            sealed = guest_assemble_driver.stage_ci_ours_artifacts(patcher, kit, ic, idonor, igolden)
+            self.assertIn('kernel_repair_efi', sealed)
+            self.assertIn('kernel_repair_binding', sealed)
+            self.assertIn('intel_commpage_abi', sealed)
+
+            import runpy
+            lock_mod = runpy.run_path(str(patcher / 'pipeline' / 'lock.py'))
+            for row in ('kernel_repair_efi', 'kernel_repair_binding', 'intel_commpage_abi'):
+                lines = [ln for ln in (igolden / row).read_text(encoding='utf-8').splitlines() if ln.strip() and not ln.startswith('#')]
+                self.assertEqual(len(lines), 1)
+                digest, rel = lines[0].split()
+                self.assertTrue(rel.startswith(f'store/ours/{row}/'), f'{row}: unexpected lock path {rel}')
+                self.assertNotIn('store/artifacts/', rel)
+                staged_path = patcher / rel
+                self.assertTrue(staged_path.exists())
+                self.assertEqual(digest, lock_mod['row_hash'](str(igolden), row, str(staged_path)))
+
+            # Verify `# hash: release-files` preserved on kernel_repair_binding and extra file excluded from hash
+            binding_text = (igolden / 'kernel_repair_binding').read_text(encoding='utf-8')
+            self.assertIn('# hash: release-files', binding_text)
+            binding_dir = patcher / 'store' / 'ours' / 'kernel_repair_binding' / 'kernel_repair_binding'
+            (binding_dir / 'extra_ignored.txt').write_bytes(b'mutated-outside-scope')
+            b_digest = [ln for ln in binding_text.splitlines() if ln.strip() and not ln.startswith('#')][0].split()[0]
+            self.assertEqual(b_digest, lock_mod['row_hash'](str(igolden), 'kernel_repair_binding', str(binding_dir)))
+
+            # Missing any of the 3 kernel repair artifacts must raise FileNotFoundError (no silent skip)
+            import shutil
+            for missing_row, rel_to_remove in (
+                ('kernel_repair_efi', Path('ours/kernel_repair_efi')),
+                ('kernel_repair_binding', Path('ours/kernel_repair_binding')),
+                ('intel_commpage_abi', Path('ours/commpage/build/commpage_abi.hpp')),
+            ):
+                p2, k2, ic2, id2, ig2 = make_fixture(tmp / f'miss-{missing_row}')
+                target = k2 / rel_to_remove
+                if target.is_dir():
+                    shutil.rmtree(target)
+                else:
+                    target.unlink()
+                with self.assertRaises(FileNotFoundError) as ctx:
+                    guest_assemble_driver.stage_ci_ours_artifacts(p2, k2, ic2, id2, ig2)
+                self.assertIn(missing_row, str(ctx.exception))
+
+    def test_release_workflow_and_ci_kit_script_build_kernel_repairs(self) -> None:
+        wf = (ROOT / '.github/workflows/release.yml').read_text(encoding='utf-8')
+        self.assertRegex(wf, r"BUILD_KERNEL_REPAIRS:\s*['\"]?1['\"]?")
+
+        ci = (ROOT / 'tools/ci_build_kit_macos.sh').read_text(encoding='utf-8')
+        self.assertIn('make_bootstrap_kc.py', ci)
+        self.assertIn('stream_ipsw_role.py', ci)
+        self.assertNotIn('--roles filesystem,rosetta', ci)
+        self.assertNotIn("find \"$APPLE_TMP/mnt-sys\" -maxdepth 5 -path '*/System/Library/KernelCollections/BootKernelExtensions.kc'", ci)
+        self.assertNotRegex(ci, r'repair_binding\.py" profile[\s\S]{0,400}\|\|\s*true')
+        self.assertIn('kc_bind.py', ci)
+        for req in (
+            'ours/commpage/build/commpage_abi.hpp',
+            'ours/kernel_repair_efi/EFI/OC/config.plist',
+            'ours/kernel_repair_efi/EFI/OC/Kexts/IntelCommpage.kext/Contents/MacOS/IntelCommpage',
+            'ours/kernel_repair_binding/profile.json',
+        ):
+            self.assertIn(req, ci)
 
 
 if __name__ == '__main__':
