@@ -767,9 +767,19 @@ def row_hash(lock, name, p):
         wf = (ROOT / '.github/workflows/release.yml').read_text(encoding='utf-8')
         self.assertRegex(wf, r"BUILD_KERNEL_REPAIRS:\s*['\"]?1['\"]?")
 
-        ci = (ROOT / 'tools/ci_build_kit_macos.sh').read_text(encoding='utf-8')
+        ci_raw = (ROOT / 'tools/ci_build_kit_macos.sh').read_bytes()
+        self.assertNotIn(b'\r', ci_raw, 'ci_build_kit_macos.sh must use LF line endings')
+        ci = ci_raw.decode('utf-8')
         self.assertIn('make_bootstrap_kc.py', ci)
         self.assertIn('stream_ipsw_role.py', ci)
+        self.assertIn('KernelDebugKit.pkg', ci)
+        self.assertIn('pkgutil --expand-full', ci)
+        self.assertIn('rm -rf "$APPLE_TMP/kdk.dmg" "$APPLE_TMP/kdk-exp"', ci)
+        self.assertLess(
+            ci.index('rm -rf "$APPLE_TMP/kdk.dmg" "$APPLE_TMP/kdk-exp"'),
+            ci.index('--role rosetta'),
+            'KDK package must be expanded and cleaned before streaming rosetta.dmg',
+        )
         self.assertNotIn('--roles filesystem,rosetta', ci)
         self.assertNotIn("find \"$APPLE_TMP/mnt-sys\" -maxdepth 5 -path '*/System/Library/KernelCollections/BootKernelExtensions.kc'", ci)
         self.assertNotRegex(ci, r'repair_binding\.py" profile[\s\S]{0,400}\|\|\s*true')

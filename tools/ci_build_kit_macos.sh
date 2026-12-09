@@ -206,7 +206,35 @@ if [[ "$BUILD_KERNEL_REPAIRS" != "0" ]]; then
     exit 1
   fi
 
-  # Stream rosetta.dmg (~1 GiB) for the x86_64 dyld shared cache and fetch Tahoe 25G342 KDK
+  # Fetch and expand Tahoe 25G342 KDK before streaming ~6.5 GiB rosetta.dmg to minimize peak runner disk usage
+  fetch_checked "$KDK_URL" "$KDK_SHA" "$APPLE_TMP/kdk.dmg"
+  hdiutil attach -readonly -nobrowse -mountpoint "$APPLE_TMP/mnt-kdk" "$APPLE_TMP/kdk.dmg"
+  KDK_DIR="$(find "$APPLE_TMP/mnt-kdk" -maxdepth 4 -type d -name '*.kdk' | head -n1 || true)"
+  if [[ -z "$KDK_DIR" ]]; then
+    KDK_PKG="$APPLE_TMP/mnt-kdk/KernelDebugKit.pkg"
+    if [[ ! -f "$KDK_PKG" ]]; then
+      KDK_PKG="$(find "$APPLE_TMP/mnt-kdk" -maxdepth 2 -type f -name '*.pkg' | head -n1 || true)"
+    fi
+    [[ -n "$KDK_PKG" && -f "$KDK_PKG" ]] || { echo "Missing *.kdk or *.pkg in kdk.dmg" >&2; exit 1; }
+    echo "==> Expanding KDK package $(basename "$KDK_PKG")"
+    df -h "$APPLE_TMP"
+    pkgutil --expand-full "$KDK_PKG" "$APPLE_TMP/kdk-exp"
+    hdiutil detach "$APPLE_TMP/mnt-kdk"
+    rm -f "$APPLE_TMP/kdk.dmg"
+    if [[ -d "$APPLE_TMP/kdk-exp/KDK.pkg/Payload/System/Library/Extensions" ]]; then
+      KDK_DIR="$APPLE_TMP/kdk-exp/KDK.pkg/Payload"
+    else
+      KDK_EXT="$(find "$APPLE_TMP/kdk-exp" -maxdepth 6 -type d -path '*/System/Library/Extensions' | head -n1 || true)"
+      [[ -n "$KDK_EXT" ]] || { echo "Missing System/Library/Extensions in expanded KDK pkg" >&2; exit 1; }
+      KDK_DIR="$(cd "$KDK_EXT/../../.." && pwd)"
+    fi
+  fi
+
+  python3 -I "$WORK/hao-patcher/tools/kernel-fixes/kernel-fixes" kdk-donors "$KDK_DIR" "$APPLE_TMP/kdk-donors" --build 25G342
+  hdiutil detach "$APPLE_TMP/mnt-kdk" >/dev/null 2>&1 || true
+  rm -rf "$APPLE_TMP/kdk.dmg" "$APPLE_TMP/kdk-exp"
+
+  # Stream rosetta.dmg for the x86_64 dyld shared cache
   python3 -I "$ROOT/tools/stream_ipsw_role.py" \
     --patcher "$WORK/hao-patcher" \
     --ipsw "$IPSW_URL" \
@@ -217,13 +245,6 @@ if [[ "$BUILD_KERNEL_REPAIRS" != "0" ]]; then
   hdiutil attach -readonly -nobrowse -mountpoint "$APPLE_TMP/mnt-ros" "$APPLE_TMP/rosetta.dmg"
   ROS_DSC="$(find "$APPLE_TMP/mnt-ros" -maxdepth 5 -path '*/dyld_shared_cache_x86_64' | head -n1)"
   [[ -n "$ROS_DSC" && -f "$ROS_DSC" ]] || { echo "Missing dyld_shared_cache_x86_64 in rosetta.dmg" >&2; exit 1; }
-
-  fetch_checked "$KDK_URL" "$KDK_SHA" "$APPLE_TMP/kdk.dmg"
-  hdiutil attach -readonly -nobrowse -mountpoint "$APPLE_TMP/mnt-kdk" "$APPLE_TMP/kdk.dmg"
-  KDK_DIR="$(find "$APPLE_TMP/mnt-kdk" -maxdepth 4 -type d -name '*.kdk' | head -n1)"
-  [[ -n "$KDK_DIR" && -d "$KDK_DIR" ]] || { echo "Missing *.kdk in kdk.dmg" >&2; exit 1; }
-
-  python3 -I "$WORK/hao-patcher/tools/kernel-fixes/kernel-fixes" kdk-donors "$KDK_DIR" "$APPLE_TMP/kdk-donors" --build 25G342
 
   # Build a minimal valid x86_64 MH_FILESET bootstrap BootKC wrapping the 26B131 kernel + Tahoe 25G342 IOSurface & Sandbox
   BOOT_KC="$APPLE_TMP/bootstrap-BootKernelExtensions.kc"
