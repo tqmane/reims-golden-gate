@@ -32,7 +32,9 @@ class GoldenGateTests(unittest.TestCase):
         self.assertEqual(pins['golden_gate']['build'], '26B131')
         self.assertEqual(pins['golden_gate']['darwin_version'], '27.2.0')
         self.assertEqual(len(pins['golden_gate']['ipsw_sha256']), 64)
-        self.assertEqual(pins['sources']['hao_runtime']['commit'], 'f3abab48c2a6022c2bd1a24aede6ba42fdb7076e')
+        self.assertEqual(pins['sources']['hao_runtime']['repository'], 'https://github.com/tqmane/hao-runtime')
+        self.assertEqual(pins['sources']['hao_runtime']['branch'], 'reims-golden-gate-electron')
+        self.assertEqual(pins['sources']['hao_runtime']['commit'], '8555009fd253fbe92178e68d237aa790cc99fe72')
         self.assertIn('third_party_downloads', pins)
         self.assertEqual(len(pins['third_party_downloads']['python_site_wheels']), 13)
         for kext in ('Lilu', 'RestrictEvents', 'CryptexFixup'):
@@ -321,11 +323,9 @@ class GoldenGateTests(unittest.TestCase):
 
     def test_hao_patch_and_guest_agent(self) -> None:
         patch_path = ROOT / 'patches/hao-runtime-electron.patch'
-        raw = patch_path.read_bytes()
-        self.assertNotIn(b'\r', raw, 'hao-runtime-electron.patch must use LF line endings')
-        text = raw.decode('utf-8')
-        for needle in ('O_CLOFORK', '_dyld_get_dlopen_image_header', 'empty_hops', 'maybe_inject_chromium_jitless'):
-            self.assertIn(needle, text)
+        self.assertFalse(patch_path.exists(), 'hao-runtime-electron.patch should be removed in favor of direct fork pin')
+        ci_text = (ROOT / 'tools/ci_build_kit_macos.sh').read_text(encoding='utf-8')
+        self.assertNotIn('hao-runtime-electron.patch', ci_text)
         import py_compile
         agent_path = ROOT / 'tools/guest-tools-agent.py'
         self.assertTrue(agent_path.is_file())

@@ -58,12 +58,6 @@ checkout_pinned "$REIMS_REPO" "$REIMS_COMMIT" "$WORK/reims"
 checkout_pinned "$PATCHER_REPO" "$PATCHER_COMMIT" "$WORK/hao-patcher"
 checkout_pinned "$RUNTIME_REPO" "$RUNTIME_COMMIT" "$WORK/hao-runtime"
 
-if [[ -f "$ROOT/patches/hao-runtime-electron.patch" ]]; then
-  echo "==> Applying patches/hao-runtime-electron.patch to hao-runtime@$RUNTIME_COMMIT"
-  git -C "$WORK/hao-runtime" apply --check "$ROOT/patches/hao-runtime-electron.patch"
-  git -C "$WORK/hao-runtime" apply "$ROOT/patches/hao-runtime-electron.patch"
-fi
-
 echo "==> Building HaoExec.kext and hao userspace runtime/tools from hao-runtime@$RUNTIME_COMMIT"
 bash "$WORK/hao-runtime/kext/build.sh" "$WORK/built-kexts" 13.0
 [[ -d "$WORK/built-kexts/HaoExec.kext/Contents/MacOS" ]]

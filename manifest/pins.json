@@ -25,8 +25,9 @@
       "commit": "dde50c388e6e87c9dc7d1c97c12ddd36e74bc3fc"
     },
     "hao_runtime": {
-      "repository": "https://github.com/lythka/hao-runtime",
-      "commit": "f3abab48c2a6022c2bd1a24aede6ba42fdb7076e",
+      "repository": "https://github.com/tqmane/hao-runtime",
+      "branch": "reims-golden-gate-electron",
+      "commit": "8555009fd253fbe92178e68d237aa790cc99fe72",
       "public_archive_url": "https://github.com/lythka/hao-runtime/releases/download/v0.0.1-beta.1/hao-runtime-26B131-497f12609b76-public.tar.gz",
       "public_archive_sha256": "d5b3f8dddb30cb289810624240411ae6d6a28448ed3597404fb92edfaacfbdc2"
     }
