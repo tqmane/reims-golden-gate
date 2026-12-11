@@ -10,6 +10,12 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
+
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+import rgfx_pointer_fix
 
 
 def pe_imports(path: Path) -> set[str]:
@@ -179,6 +185,7 @@ def package_engine(args: argparse.Namespace, pins: dict) -> Path:
         if not src.is_dir():
             raise FileNotFoundError(f'Missing guest prebuilt kext: {src}')
         shutil.copytree(src, out / 'share/reims/kexts' / kext, dirs_exist_ok=True)
+    rgfx_pointer_fix.ensure_rgfx_pointer_fix_kext(out / 'share/reims/kexts')
     if (kext_root / 'set.toml').is_file():
         shutil.copy2(kext_root / 'set.toml', out / 'share/reims/kexts/set.toml')
 

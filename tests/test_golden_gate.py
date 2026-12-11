@@ -789,8 +789,72 @@ def row_hash(lock, name, p):
             'ours/kernel_repair_efi/EFI/OC/config.plist',
             'ours/kernel_repair_efi/EFI/OC/Kexts/IntelCommpage.kext/Contents/MacOS/IntelCommpage',
             'ours/kernel_repair_binding/profile.json',
+            'tools/rgfx_pointer_fix.py',
         ):
             self.assertIn(req, ci)
+        self.assertIn('import rgfx_pointer_fix', (ROOT / 'tools/ci_package_engine_win.py').read_text(encoding='utf-8'))
+        self.assertIn('ensure_rgfx_pointer_fix_kext', (ROOT / 'tools/ci_package_engine_win.py').read_text(encoding='utf-8'))
+
+    def test_rgfx_pointer_fix_bundle_and_export_bound_opencore(self) -> None:
+        import shutil
+        import tarfile
+        import rgfx_pointer_fix
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            kit = tmp / 'kit'
+            kexts = kit / 'reims-graphics' / 'kexts'
+            for gk in ('Graft.kext', 'ReimsGraphics.kext', 'RgfxGate.kext'):
+                (kexts / gk / 'Contents').mkdir(parents=True)
+            rgfx_pointer_fix.ensure_rgfx_pointer_fix_kext(kexts)
+
+            macho = (kexts / 'RgfxPointerFix.kext' / 'Contents' / 'MacOS' / 'RgfxPointerFix').read_bytes()
+            magic, cputype, _, filetype = struct.unpack_from('<IIII', macho, 0)
+            self.assertEqual((magic, cputype, filetype), (0xFEEDFACF, 0x01000007, 11))
+
+            cfg = {'Kernel': {'Add': [{'BundlePath': 'RgfxGate.kext', 'Enabled': True}]}}
+            self.assertTrue(rgfx_pointer_fix.ensure_config_plist_entry(cfg))
+            self.assertFalse(rgfx_pointer_fix.ensure_config_plist_entry(cfg))
+            self.assertEqual([e['BundlePath'] for e in cfg['Kernel']['Add']], ['RgfxGate.kext', 'RgfxPointerFix.kext'])
+
+            # Verify export_bound_opencore copies RgfxPointerFix.kext & updates oc_src/config.plist
+            mnt = tmp / 'mnt'
+            fixture_oc = mnt / 'EFI' / 'OC'
+            (fixture_oc / 'Drivers').mkdir(parents=True)
+            (fixture_oc / 'Drivers' / 'apfs.efi').write_bytes(b'apfs')
+            (fixture_oc / 'Kexts' / 'HaoExec.kext' / 'Contents').mkdir(parents=True)
+            (fixture_oc / 'config.plist').write_bytes(plistlib.dumps({
+                'Kernel': {
+                    'Add': [{'BundlePath': 'HaoExec.kext', 'Enabled': True}],
+                    'Patch': [],
+                },
+            }))
+            out_tar = tmp / 'gg-oc.tar.gz'
+            captured_oc = tmp / 'captured_oc'
+
+            def fake_run(cmd, **_kwargs):
+                if cmd[:3] == ['diskutil', 'mount', '-mountPoint']:
+                    shutil.copytree(fixture_oc, Path(cmd[3]) / 'EFI' / 'OC')
+                return ''
+
+            def fake_unmount(cmd, **_kwargs):
+                if len(cmd) >= 3 and cmd[:2] == ['diskutil', 'unmount']:
+                    src = Path(cmd[2]) / 'EFI' / 'OC'
+                    if src.is_dir():
+                        shutil.copytree(src, captured_oc, dirs_exist_ok=True)
+
+            from unittest.mock import patch
+            with patch.object(guest_assemble_driver, 'run', side_effect=fake_run), \
+                 patch.object(guest_assemble_driver.subprocess, 'run', side_effect=fake_unmount):
+                guest_assemble_driver.export_bound_opencore('disk9', kit, out_tar)
+
+            updated_cfg = plistlib.loads((captured_oc / 'config.plist').read_bytes())
+            self.assertIn('RgfxPointerFix.kext', [e['BundlePath'] for e in updated_cfg['Kernel']['Add']])
+            self.assertTrue((captured_oc / 'Kexts' / 'RgfxPointerFix.kext' / 'Contents' / 'MacOS' / 'RgfxPointerFix').is_file())
+            with tarfile.open(out_tar, 'r:gz') as tf:
+                names = set(tf.getnames())
+            self.assertIn('Kexts/RgfxPointerFix.kext/Contents/MacOS/RgfxPointerFix', names)
+            self.assertIn('Kexts/RgfxPointerFix.kext/Contents/Info.plist', names)
 
 
 if __name__ == '__main__':

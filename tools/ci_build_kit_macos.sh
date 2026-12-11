@@ -107,6 +107,7 @@ unpack_kext "$WORK/downloads/$CF_FILE" "CryptexFixup" "$OC_PACK/kexts"
 for gk in Graft.kext ReimsGraphics.kext RgfxGate.kext; do
   ditto --norsrc --noextattr --noacl "$WORK/reims/guest/prebuilt/$gk" "$OC_PACK/kexts/$gk"
 done
+python3 -I "$ROOT/tools/rgfx_pointer_fix.py" --kexts-dir "$OC_PACK/kexts"
 
 ditto "$WORK/hao-patcher/tools/kc-binder/src" "$OC_PACK/kc-binder/src"
 ditto "$WORK/hao-patcher/tools/kc-binder/recipes" "$OC_PACK/kc-binder/recipes"
@@ -371,6 +372,8 @@ cp "$WORK/reims/guest/prebuilt/set.toml" "$KIT/reims-graphics/set.toml"
 for gk in Graft.kext ReimsGraphics.kext RgfxGate.kext; do
   ditto --norsrc --noextattr --noacl "$WORK/reims/guest/prebuilt/$gk" "$KIT/reims-graphics/kexts/$gk"
 done
+python3 -I "$ROOT/tools/rgfx_pointer_fix.py" --kexts-dir "$KIT/reims-graphics/kexts"
+cp "$ROOT/tools/rgfx_pointer_fix.py" "$KIT/reims-graphics/rgfx_pointer_fix.py"
 cp "$WORK/downloads/"*.zip "$KIT/downloads/"
 cp "$PINS" "$KIT/pins.json"
 

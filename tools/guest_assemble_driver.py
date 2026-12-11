@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -36,6 +37,21 @@ import urllib.request
 
 PROGRESS_URL: str | None = None
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _load_rgfx_pointer_fix(kit_dir: Path | None = None):
+    """Locate sibling or staged kit rgfx_pointer_fix.py without duplicating kext generation logic."""
+    candidates = [Path(__file__).resolve().parent / 'rgfx_pointer_fix.py']
+    if kit_dir is not None:
+        candidates.append(kit_dir / 'reims-graphics' / 'rgfx_pointer_fix.py')
+    for cand in candidates:
+        if cand.is_file():
+            spec = importlib.util.spec_from_file_location('rgfx_pointer_fix', cand)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod
+    return None
 
 
 def _urlopen_local(req: urllib.request.Request | str, timeout: int = 30):
@@ -462,15 +478,22 @@ def export_bound_opencore(disk_dev: str, kit_dir: Path, out_tar: Path) -> None:
                 if src_k.is_dir():
                     shutil.copytree(src_k, stage / 'Kexts' / kext)
 
-            for gk in ('Graft.kext', 'ReimsGraphics.kext', 'RgfxGate.kext'):
+            for gk in ('Graft.kext', 'ReimsGraphics.kext', 'RgfxGate.kext', 'RgfxPointerFix.kext'):
                 src_gk = kit_dir / 'reims-graphics' / 'kexts' / gk
                 if src_gk.is_dir():
                     shutil.copytree(src_gk, stage / 'Kexts' / gk)
                     shutil.copytree(src_gk, oc_src / 'Kexts' / gk, dirs_exist_ok=True)
+            pointer_fix_mod = _load_rgfx_pointer_fix(kit_dir)
+            if pointer_fix_mod is not None:
+                pointer_fix_mod.ensure_rgfx_pointer_fix_kext(stage / 'Kexts')
+                pointer_fix_mod.ensure_rgfx_pointer_fix_kext(oc_src / 'Kexts')
 
             cfg_path = oc_src / 'config.plist'
             if cfg_path.is_file():
                 cfg = plistlib.loads(cfg_path.read_bytes())
+                if pointer_fix_mod is not None and (oc_src / 'Kexts' / 'RgfxPointerFix.kext').is_dir():
+                    if pointer_fix_mod.ensure_config_plist_entry(cfg):
+                        cfg_path.write_bytes(plistlib.dumps(cfg, sort_keys=False))
                 patches = []
                 for item in cfg.get('Kernel', {}).get('Patch', []):
                     if item.get('Enabled'):
