@@ -621,11 +621,11 @@ def install_arm64_tools_to_target(
                 'ProgramArguments': [
                     '/private/var/db/reims-arm64-tools/python/bin/python3',
                     '/private/var/db/reims-arm64-tools/guest-tools-agent.py',
-                    '--auto-embed',
+                    '--watch-embed',
                 ],
                 'WatchPaths': ['/Applications'],
-                'StartInterval': 5,
                 'RunAtLoad': True,
+                'KeepAlive': True,
                 'StandardOutPath': '/var/log/reims-hao-embedd.log',
                 'StandardErrorPath': '/var/log/reims-hao-embedd.log',
             }

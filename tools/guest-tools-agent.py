@@ -6,12 +6,14 @@ configured WebDAV shared folders / read-only drives under ~/ReimsShared.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import base64
 import hashlib
 import json
 import os
 from pathlib import Path
 import plistlib
+import pwd
 import shutil
 import struct
 import subprocess
@@ -24,6 +26,8 @@ import urllib.request
 
 CONFIG_PATH = Path.home() / 'Library' / 'Application Support' / 'ReimsGuestTools' / 'config.json'
 AGENT_LABEL = 'com.reims.guesttools'
+EMBED_DAEMON_LABEL = 'com.reims.hao-embedd'
+EMBED_DAEMON_PLIST = Path('/Library/LaunchDaemons/com.reims.hao-embedd.plist')
 PREPARED_APPS_DIR = Path.home() / 'Applications' / 'Reims ARM64 Apps'
 LSREGISTER_BIN = '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister'
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -390,9 +394,185 @@ def _strip_quarantine_and_perms(bundle: Path) -> None:
     subprocess.run(['/usr/bin/xattr', '-dr', 'com.apple.quarantine', str(bundle)], capture_output=True, check=False)
 
 
+def _touch_bundle_timestamps(app: Path) -> None:
+    for p in (app, app / 'Contents', app / 'Contents' / 'Info.plist'):
+        try:
+            if p.exists():
+                os.utime(p, None)
+        except OSError:
+            pass
+
+
+def _active_gui_users() -> list[tuple[int, str]]:
+    users: list[tuple[int, str]] = []
+    seen_uids: set[int] = set()
+    try:
+        out = subprocess.run(['/usr/bin/stat', '-f', '%Su', '/dev/console'], capture_output=True, text=True, timeout=3)
+        name = (out.stdout or '').strip()
+        if name and name not in ('root', 'loginwindow', '_mbsetupuser'):
+            pw = pwd.getpwnam(name)
+            if pw.pw_uid >= 500:
+                users.append((pw.pw_uid, name))
+                seen_uids.add(pw.pw_uid)
+    except Exception:
+        pass
+    if os.geteuid() != 0:
+        uid = os.getuid()
+        if uid >= 500 and uid not in seen_uids:
+            try:
+                users.append((uid, pwd.getpwuid(uid).pw_name))
+            except Exception:
+                pass
+    return users
+
+
 def _register_launch_services(app: Path) -> None:
+    _touch_bundle_timestamps(app)
+    app_str = str(app)
     if os.path.isfile(LSREGISTER_BIN):
-        subprocess.run([LSREGISTER_BIN, '-f', str(app)], capture_output=True, check=False, timeout=30)
+        subprocess.run([LSREGISTER_BIN, '-f', '-R', '-trusted', app_str], capture_output=True, check=False, timeout=20)
+    subprocess.run(['/usr/bin/mdimport', app_str], capture_output=True, check=False, timeout=10)
+
+    js_notify = (
+        'ObjC.import("AppKit");'
+        f'$.NSWorkspace.sharedWorkspace.noteFileSystemChanged($({json.dumps(app_str)}));'
+    )
+    finder_update = (
+        f'try\n tell application "Finder" to update (POSIX file {json.dumps(app_str)})\nend try'
+    )
+    if os.geteuid() == 0:
+        for uid, uname in _active_gui_users():
+            if os.path.isfile(LSREGISTER_BIN):
+                subprocess.run(
+                    ['/bin/launchctl', 'asuser', str(uid), '/usr/bin/sudo', '-u', uname, LSREGISTER_BIN, '-f', '-R', '-trusted', app_str],
+                    capture_output=True, check=False, timeout=15,
+                )
+            subprocess.run(
+                ['/bin/launchctl', 'asuser', str(uid), '/usr/bin/sudo', '-u', uname, '/usr/bin/osascript', '-l', 'JavaScript', '-e', js_notify],
+                capture_output=True, check=False, timeout=5,
+            )
+            subprocess.run(
+                ['/bin/launchctl', 'asuser', str(uid), '/usr/bin/sudo', '-u', uname, '/usr/bin/osascript', '-e', finder_update],
+                capture_output=True, check=False, timeout=5,
+            )
+    else:
+        subprocess.run(['/usr/bin/osascript', '-l', 'JavaScript', '-e', js_notify], capture_output=True, check=False, timeout=5)
+        subprocess.run(['/usr/bin/osascript', '-e', finder_update], capture_output=True, check=False, timeout=5)
+
+
+def _scan_cache_path() -> Path:
+    if os.geteuid() == 0:
+        return Path('/private/var/db/reims-arm64-tools/scan-cache.json')
+    return Path.home() / '.cache' / 'reims-arm64-scan-cache.json'
+
+
+def _load_scan_cache() -> dict:
+    p = _scan_cache_path()
+    try:
+        if p.is_file():
+            obj = json.loads(p.read_text(encoding='utf-8'))
+            return obj if isinstance(obj, dict) else {}
+    except Exception:
+        pass
+    return {}
+
+
+def _save_scan_cache(cache: dict) -> None:
+    p = _scan_cache_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix('.tmp')
+        tmp.write_text(json.dumps(cache), encoding='utf-8')
+        os.replace(tmp, p)
+    except Exception:
+        pass
+
+
+def _self_source_bytes() -> bytes | None:
+    self_file = globals().get('__file__')
+    if self_file:
+        p = Path(self_file)
+        try:
+            if p.is_file():
+                return p.read_bytes()
+        except OSError:
+            pass
+    b64 = os.environ.get('REIMS_AGENT_B64', '')
+    if b64:
+        try:
+            return base64.b64decode(b64)
+        except Exception:
+            pass
+    return None
+
+
+def _dir_tree_stamp(root: Path, max_depth: int = 4) -> tuple[int, int, int]:
+    """Fast timestamp+count digest across code folders without touching Resources/."""
+    if not root.is_dir():
+        return (0, 0, 0)
+    max_mt = 0
+    max_ct = 0
+    count = 0
+    stack: list[tuple[Path, int]] = [(root, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    count += 1
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                        if st.st_mtime_ns > max_mt:
+                            max_mt = st.st_mtime_ns
+                        if st.st_ctime_ns > max_ct:
+                            max_ct = st.st_ctime_ns
+                    except OSError:
+                        continue
+                    if depth < max_depth and entry.is_dir(follow_symlinks=False):
+                        ename = entry.name
+                        if ename in ('Resources', '_CodeSignature') or ename.endswith('.lproj'):
+                            continue
+                        stack.append((Path(entry.path), depth + 1))
+        except OSError:
+            continue
+    return (max_mt, max_ct, count)
+
+
+def _bundle_stamp(app: Path) -> tuple | None:
+    contents = app / 'Contents'
+    info_plist = contents / 'Info.plist'
+    if not info_plist.is_file():
+        return None
+    exe = _app_executable(app)
+    if exe is None or not exe.is_file():
+        return None
+    try:
+        ap_st = app.lstat()
+        ct_st = contents.lstat()
+        pl_st = info_plist.lstat()
+        ex_st = exe.lstat()
+        cs = contents / '_CodeSignature'
+        cs_st = cs.lstat() if cs.is_dir() else None
+    except OSError:
+        return None
+    parts: list[int] = [
+        ap_st.st_mtime_ns, ap_st.st_ctime_ns,
+        ct_st.st_mtime_ns, ct_st.st_ctime_ns,
+        pl_st.st_mtime_ns, pl_st.st_ctime_ns, pl_st.st_size,
+        ex_st.st_mtime_ns, ex_st.st_ctime_ns, ex_st.st_size,
+        cs_st.st_mtime_ns if cs_st else 0, cs_st.st_ctime_ns if cs_st else 0,
+    ]
+    for sub in ('MacOS', 'Frameworks', 'PlugIns', 'Helpers', 'XPCServices', 'Library'):
+        parts.extend(_dir_tree_stamp(contents / sub))
+    return tuple(parts)
+
+
+def _should_skip_known_universal_heavy(app: Path) -> bool:
+    if app.name == 'Xcode.app' or app.name.startswith('Xcode-'):
+        arches = _app_architectures(app)
+        if any(a in ('x86_64', 'x86_64h') for a in arches):
+            return True
+    return False
 
 
 def _backup_root() -> Path:
@@ -454,6 +634,11 @@ def embed_arm64_app_in_place(app: Path, hp: dict) -> dict:
         target_app = dest
 
     _strip_quarantine_and_perms(target_app)
+    try:
+        app_stat = target_app.lstat()
+        orig_uid, orig_gid = app_stat.st_uid, app_stat.st_gid
+    except OSError:
+        orig_uid, orig_gid = 0, 0
     execs = _scan_arm64_only_executables(target_app)
     if not execs:
         _register_launch_services(target_app)
@@ -480,25 +665,61 @@ def embed_arm64_app_in_place(app: Path, hp: dict) -> dict:
             pass
 
     env = _tool_env()
-    batch_size = 32
-    for start in range(0, len(execs), batch_size):
-        batch = execs[start:start + batch_size]
-        cmd = [
-            hp['python_path'], '-I', hp['embed_path'],
-            '--stub', hp['stub_path'],
-            '--in-place',
-            *[str(e) for e in batch],
-        ]
-        timeout_sec = min(1800, max(300, len(batch) * 20))
-        res = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout_sec)
-        if res.returncode != 0:
-            lines = [
-                ln for ln in ((res.stdout or '') + '\n' + (res.stderr or '')).splitlines()
-                if ln.strip() and 'open() failed due to 2' not in ln
-            ]
-            detail = ' | '.join(lines[-8:]) or (res.stderr or res.stdout).strip()
-            raise RuntimeError(f'hao-embed --in-place failed ({res.returncode}): {detail}')
+    # Embed the main bundle executable first so LaunchServices/Finder sees an x86_64 slice asap.
+    ordered: list[list[Path]] = []
+    if execs:
+        ordered.append([execs[0]])
+        if len(execs) > 1:
+            ordered.extend([[e] for e in execs[1:]])
 
+    def run_embed_one(batch: list[Path]) -> None:
+        worker_env = env.copy()
+        base_tmp = worker_env.get('TMPDIR')
+        worker_tmp = None
+        if base_tmp:
+            worker_tmp = tempfile.mkdtemp(prefix='hao-w-', dir=base_tmp)
+            os.chmod(worker_tmp, 0o700)
+            worker_env['TMPDIR'] = worker_tmp
+        try:
+            cmd = [
+                hp['python_path'], '-I', hp['embed_path'],
+                '--stub', hp['stub_path'],
+                '--in-place',
+                *[str(e) for e in batch],
+            ]
+            timeout_sec = min(1800, max(300, len(batch) * 20))
+            res = subprocess.run(cmd, capture_output=True, text=True, env=worker_env, timeout=timeout_sec)
+            if res.returncode != 0:
+                lines = [
+                    ln for ln in ((res.stdout or '') + '\n' + (res.stderr or '')).splitlines()
+                    if ln.strip() and 'open() failed due to 2' not in ln
+                ]
+                detail = ' | '.join(lines[-8:]) or (res.stderr or res.stdout).strip()
+                raise RuntimeError(f'hao-embed --in-place failed ({res.returncode}): {detail}')
+        finally:
+            if worker_tmp:
+                shutil.rmtree(worker_tmp, ignore_errors=True)
+
+    if ordered:
+        run_embed_one(ordered[0])
+        rest = ordered[1:]
+        if rest:
+            workers = min(4, max(1, (os.cpu_count() or 2) // 2), len(rest))
+            if workers <= 1:
+                run_embed_one([b[0] for b in rest])
+            else:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futs = [pool.submit(run_embed_one, b) for b in rest]
+                    for fut in as_completed(futs):
+                        fut.result()
+
+    if os.geteuid() == 0 and orig_uid >= 500:
+        for exe in execs:
+            try:
+                os.chown(exe, orig_uid, orig_gid, follow_symlinks=False)
+            except OSError:
+                pass
+    _strip_quarantine_and_perms(target_app)
     _register_launch_services(target_app)
     arches = _app_architectures(target_app)
     return {
@@ -511,7 +732,7 @@ def embed_arm64_app_in_place(app: Path, hp: dict) -> dict:
     }
 
 
-def _bundle_is_copy_stable(app: Path, min_age_sec: float = 2.0) -> bool:
+def _bundle_is_copy_stable(app: Path, min_age_sec: float = 0.5) -> bool:
     """Return True only when an .app bundle looks fully copied and readable (not mid-copy)."""
     now = time.time()
     info_plist = app / 'Contents' / 'Info.plist'
@@ -521,12 +742,17 @@ def _bundle_is_copy_stable(app: Path, min_age_sec: float = 2.0) -> bool:
     if exe is None or not exe.is_file():
         return False
     check_paths = [app, app / 'Contents', info_plist, exe]
+    fw = app / 'Contents' / 'Frameworks'
+    if fw.is_dir():
+        check_paths.append(fw)
     for p in check_paths:
         try:
-            st = p.stat()
+            st = p.lstat()
         except OSError:
             return False
-        if now - st.st_mtime < min_age_sec:
+        # Require both mtime and ctime age: Finder often preserves source mtime when copying from DMGs.
+        newest = max(st.st_mtime, st.st_ctime)
+        if now - newest < min_age_sec:
             return False
     try:
         with exe.open('rb') as f:
@@ -537,42 +763,122 @@ def _bundle_is_copy_stable(app: Path, min_age_sec: float = 2.0) -> bool:
     return True
 
 
-def auto_embed_installed_apps(hp: dict | None = None, min_age_sec: float = 2.0) -> list[dict]:
+def _embed_scan_dirs() -> list[Path]:
+    dirs: list[Path] = [Path('/Applications')]
+    seen: set[Path] = {Path('/Applications')}
+    home_bases = []
+    if os.geteuid() == 0:
+        for user_home in sorted(Path('/Users').iterdir()):
+            if user_home.is_symlink() or user_home.name in ('Shared', 'Guest') or user_home.name.startswith('.') or not user_home.is_dir():
+                continue
+            home_bases.append(user_home)
+    else:
+        home_bases.append(Path.home())
+    for user_home in home_bases:
+        for sub in ('Applications', 'Downloads', 'Desktop'):
+            d = user_home / sub
+            if d.is_dir() and d not in seen:
+                seen.add(d)
+                dirs.append(d)
+    return dirs
+
+
+def auto_embed_installed_apps(
+    hp: dict | None = None,
+    min_age_sec: float = 0.5,
+    scan_cache: dict | None = None,
+    pending_stamps: dict[str, tuple[tuple, float]] | None = None,
+) -> list[dict]:
     hp = hp or find_hao_paths()
     if not (hp.get('embed_path') and hp.get('stub_path') and hp.get('stub_obj_path') and hp.get('clang_path')):
         return []
-    scan_dirs: list[Path] = [Path('/Applications')]
-    if os.geteuid() == 0:
-        for user_home in sorted(Path('/Users').iterdir()):
-            if user_home.name == 'Shared' or not user_home.is_dir():
-                continue
-            uapp = user_home / 'Applications'
-            if uapp.is_dir():
-                scan_dirs.append(uapp)
-    else:
-        uapp = Path.home() / 'Applications'
-        if uapp.is_dir():
-            scan_dirs.append(uapp)
-
+    cache_owned = scan_cache is None
+    if cache_owned:
+        scan_cache = _load_scan_cache()
+    cache_dirty = False
     results: list[dict] = []
-    for base in scan_dirs:
+    now_mono = time.monotonic()
+
+    for base in _embed_scan_dirs():
         if not base.is_dir():
             continue
-        for app in sorted(base.glob('*.app')):
-            if app.is_symlink() or app == PREPARED_APPS_DIR:
+        try:
+            entries = sorted(base.glob('*.app'))
+        except OSError:
+            continue
+        for app in entries:
+            if app.is_symlink() or app == PREPARED_APPS_DIR or 'Reims ARM64 Apps' in app.parts:
                 continue
             if not os.access(app, os.W_OK):
                 continue
-            if not _bundle_is_copy_stable(app, min_age_sec=min_age_sec):
+            key = str(app)
+            stamp = _bundle_stamp(app)
+            if stamp is None:
                 continue
+            stamp_list = list(stamp)
+            if scan_cache.get(key) == stamp_list:
+                continue
+            if _should_skip_known_universal_heavy(app):
+                scan_cache[key] = stamp_list
+                cache_dirty = True
+                continue
+            if pending_stamps is not None:
+                prev = pending_stamps.get(key)
+                if prev is None or prev[0] != stamp:
+                    pending_stamps[key] = (stamp, now_mono)
+                    continue
+                if now_mono - prev[1] < min_age_sec:
+                    continue
+            elif not _bundle_is_copy_stable(app, min_age_sec=min_age_sec):
+                continue
+
             execs = _scan_arm64_only_executables(app)
             if not execs:
+                scan_cache[key] = stamp_list
+                cache_dirty = True
+                if pending_stamps is not None:
+                    pending_stamps.pop(key, None)
                 continue
             try:
-                results.append(embed_arm64_app_in_place(app, hp))
+                res = embed_arm64_app_in_place(app, hp)
+                results.append(res)
+                new_stamp = _bundle_stamp(app)
+                if new_stamp is not None:
+                    scan_cache[key] = list(new_stamp)
+                    cache_dirty = True
+                if pending_stamps is not None:
+                    pending_stamps.pop(key, None)
             except Exception as exc:
-                results.append({'schema': 1, 'ok': False, 'path': str(app), 'error': str(exc)})
+                results.append({'schema': 1, 'ok': False, 'path': key, 'error': str(exc)})
+    if cache_owned and cache_dirty:
+        _save_scan_cache(scan_cache)
+    elif not cache_owned and cache_dirty:
+        _save_scan_cache(scan_cache)
     return results
+
+
+def run_watch_embed_loop() -> int:
+    hp = find_hao_paths()
+    scan_cache = _load_scan_cache()
+    pending_stamps: dict[str, tuple[tuple, float]] = {}
+    last_refresh = time.monotonic()
+    while True:
+        try:
+            now_mono = time.monotonic()
+            if now_mono - last_refresh >= 15.0:
+                hp = find_hao_paths()
+                last_refresh = now_mono
+            res = auto_embed_installed_apps(
+                hp=hp,
+                min_age_sec=0.4,
+                scan_cache=scan_cache,
+                pending_stamps=pending_stamps,
+            )
+            if res:
+                print(json.dumps({'schema': 1, 'results': res}, ensure_ascii=False), flush=True)
+        except Exception as exc:
+            print(json.dumps({'schema': 1, 'watch_error': str(exc)}, ensure_ascii=False), flush=True)
+        time.sleep(0.25 if pending_stamps else 0.5)
 
 
 def sync_hao_watch_once(hp: dict | None = None, directory: Path | None = None, set_arm_name: str | None = None) -> tuple[int, str, str]:
@@ -878,8 +1184,51 @@ def _read_arm64_request(args: list[str]) -> tuple[str, bool]:
     return (pos[0] if pos else ''), force_arm
 
 
+def install_embed_daemon(script_dest: Path | None = None) -> dict:
+    tools_dir = Path('/private/var/db/reims-arm64-tools')
+    dest = script_dest or (tools_dir / 'guest-tools-agent.py')
+    if os.geteuid() != 0:
+        raise PermissionError('install_embed_daemon requires root privileges')
+    tools_dir.mkdir(parents=True, exist_ok=True)
+    src_bytes = _self_source_bytes()
+    self_file = globals().get('__file__')
+    same_path = bool(self_file and Path(self_file).resolve() == dest.resolve())
+    if src_bytes and not same_path:
+        dest.write_bytes(src_bytes)
+        os.chmod(dest, 0o755)
+    elif dest.is_file():
+        os.chmod(dest, 0o755)
+    py_exe = pick_python_executable()
+    watch_paths = ['/Applications']
+    for user_home in sorted(Path('/Users').iterdir()):
+        if user_home.is_symlink() or user_home.name in ('Shared', 'Guest') or user_home.name.startswith('.') or not user_home.is_dir():
+            continue
+        for sub in ('Applications', 'Downloads', 'Desktop'):
+            p = user_home / sub
+            if p.is_dir():
+                watch_paths.append(str(p))
+    plist_obj = {
+        'Label': EMBED_DAEMON_LABEL,
+        'ProgramArguments': [py_exe, str(dest), '--watch-embed'],
+        'WatchPaths': watch_paths,
+        'RunAtLoad': True,
+        'KeepAlive': True,
+        'StandardOutPath': '/var/log/reims-hao-embedd.log',
+        'StandardErrorPath': '/var/log/reims-hao-embedd.log',
+    }
+    EMBED_DAEMON_PLIST.parent.mkdir(parents=True, exist_ok=True)
+    EMBED_DAEMON_PLIST.write_bytes(plistlib.dumps(plist_obj))
+    os.chmod(EMBED_DAEMON_PLIST, 0o644)
+    subprocess.run(['/bin/launchctl', 'bootout', f'system/{EMBED_DAEMON_LABEL}'], capture_output=True, check=False)
+    subprocess.run(['/bin/launchctl', 'bootstrap', 'system', str(EMBED_DAEMON_PLIST)], capture_output=True, check=False)
+    return {'schema': 1, 'installed': True, 'daemon': EMBED_DAEMON_LABEL, 'watch_paths': watch_paths}
+
+
 def main() -> int:
     argv = sys.argv[1:]
+    if '--install-embed-daemon' in argv:
+        print(json.dumps(install_embed_daemon(), ensure_ascii=False))
+        return 0
     if '--install' in argv:
         app_dir = CONFIG_PATH.parent
         app_dir.mkdir(parents=True, exist_ok=True)
@@ -888,11 +1237,15 @@ def main() -> int:
             CONFIG_PATH.write_text(cfg_json, encoding='utf-8')
             os.chmod(CONFIG_PATH, 0o600)
         dest = app_dir / 'guest-tools-agent.py'
-        src = Path(__file__).resolve()
-        if src != dest:
-            dest.write_text(src.read_text(encoding='utf-8'), encoding='utf-8')
+        src_bytes = _self_source_bytes()
+        self_file = globals().get('__file__')
+        same_path = bool(self_file and Path(self_file).resolve() == dest.resolve())
+        if src_bytes and not same_path:
+            dest.write_bytes(src_bytes)
             os.chmod(dest, 0o755)
         try:
+            if os.geteuid() == 0 and Path('/private/var/db/reims-arm64-tools').is_dir():
+                install_embed_daemon()
             sync_hao_watch_once()
         except Exception:
             pass
@@ -906,6 +1259,8 @@ def main() -> int:
     if '--auto-embed' in argv:
         print(json.dumps({'schema': 1, 'results': auto_embed_installed_apps()}, ensure_ascii=False))
         return 0
+    if '--watch-embed' in argv:
+        return run_watch_embed_loop()
     if '--prepare-arm64' in argv:
         app_path, force_arm = _read_arm64_request(argv)
         print(json.dumps(prepare_arm64_app(app_path, force_arm=force_arm), ensure_ascii=False))
